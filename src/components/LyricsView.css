@@ -1,0 +1,83 @@
+.lyrics-container {
+  flex: 1;
+  width: 100%;
+  max-height: 400px;
+  overflow-y: auto;
+  scrollbar-width: none; /* Firefox */
+  -ms-overflow-style: none;  /* IE and Edge */
+  display: flex;
+  flex-direction: column;
+  padding: 0 1rem;
+  mask-image: linear-gradient(to bottom, transparent, black 15%, black 85%, transparent);
+  -webkit-mask-image: linear-gradient(to bottom, transparent, black 15%, black 85%, transparent);
+}
+
+.lyrics-container::-webkit-scrollbar {
+  display: none;
+}
+
+.lyrics-container.static {
+  mask-image: none;
+  -webkit-mask-image: none;
+  padding: 2rem 1rem;
+}
+
+.lyrics-padding {
+  min-height: 150px;
+}
+
+.lyric-line {
+  font-size: 1.8rem;
+  font-weight: 700;
+  line-height: 1.4;
+  color: rgba(255, 255, 255, 0.4);
+  margin-bottom: 1.2rem;
+  transition: all 0.4s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+  transform-origin: left center;
+  filter: blur(1px);
+}
+
+.lyric-line.passed {
+  color: rgba(255, 255, 255, 0.6);
+  font-size: 1.8rem;
+  filter: blur(0);
+}
+
+.lyric-line.active {
+  color: #fff;
+  font-size: 2.2rem;
+  text-shadow: 0 0 20px var(--dynamic-glow, rgba(255,255,255,0.4));
+  filter: blur(0);
+  transform: scale(1.02);
+}
+
+.lyric-line-static {
+  font-size: 1.2rem;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.9);
+  line-height: 1.6;
+  margin-bottom: 0.8rem;
+  text-align: center;
+}
+
+.lyrics-message {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  color: rgba(255,255,255,0.6);
+  font-weight: 500;
+  font-size: 1.2rem;
+}
+
+@media (max-width: 768px) {
+  .lyric-line {
+    font-size: 1.4rem;
+  }
+  .lyric-line.passed {
+    font-size: 1.4rem;
+  }
+  .lyric-line.active {
+    font-size: 1.6rem;
+  }
+}

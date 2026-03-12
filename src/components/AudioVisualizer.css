@@ -1,0 +1,45 @@
+.audio-visualizer {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 4px;
+  height: 60px;
+  width: 100%;
+  margin: 1rem 0;
+  opacity: 0.5;
+  transition: opacity 0.5s ease;
+}
+
+.audio-visualizer.active {
+  opacity: 1;
+}
+
+.viz-bar {
+  width: 6px;
+  border-radius: 3px;
+  background-color: var(--bar-bg);
+  box-shadow: 0 0 10px var(--bar-bg);
+  height: 5px; /* Default rest state */
+  transition: height 0.2s ease;
+}
+
+.audio-visualizer.active .viz-bar {
+  animation: bounceBar var(--anim-dur) ease-in-out var(--anim-del) infinite alternate;
+}
+
+@keyframes bounceBar {
+  0% {
+    height: 5px;
+  }
+  100% {
+    height: var(--bar-height);
+  }
+}
+
+/* Mobile responsive */
+@media (max-width: 600px) {
+  .viz-bar {
+    width: 4px;
+    gap: 2px;
+  }
+}
