@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { Play, Pause, SkipForward, SkipBack, Volume2, VolumeX, ListMusic, ChevronDown, Heart, Shuffle, Repeat, Plus, FolderPlus, ArrowLeft, MoreHorizontal, Trash2, X, Music, Mic2 } from 'lucide-react';
 import { usePlayer } from '../context/PlayerContext';
+import { useAuth } from '../context/AuthContext';
+import { useToast } from '../context/ToastContext';
 import { searchTracks, normalizeTrack } from '../services/deezer';
 import { FastAverageColor } from 'fast-average-color';
 import AudioVisualizer from './AudioVisualizer';
@@ -29,12 +31,15 @@ const FullScreenPlayer = ({ isOpen, onClose }) => {
     currentTrack, isPlaying, togglePlay, playNext, playPrev,
     queue, progress, duration, seek, volume, setVolume, muted, setMuted,
     setShowQueue, showQueue, history, addToQueue, play,
-    removeFromQueue, clearQueue, isLoadingAudio
+    removeFromQueue, clearQueue, isLoadingAudio,
+    isShuffle, toggleShuffle, repeatMode, toggleRepeat
   } = usePlayer();
+  const { isLiked, toggleLike } = useAuth();
+  const { addToast } = useToast();
 
   const [diveText, setDiveText] = useState('');
   const [showContent, setShowContent] = useState(false);
-  const [liked, setLiked] = useState(false);
+  const liked = currentTrack ? isLiked(currentTrack.id) : false;
   const [suggestions, setSuggestions] = useState([]);
   const [activeMenu, setActiveMenu] = useState(null);
   const [showLyrics, setShowLyrics] = useState(false);
@@ -62,17 +67,39 @@ const FullScreenPlayer = ({ isOpen, onClose }) => {
     if (isOpen && currentTrack) {
       const songName = currentTrack.name;
       // Search by the song name to find tracks with similar vibes/mood
-      searchTracks(songName, 15).then(res => {
+      searchTracks(songName, 20).then(res => {
         const normalized = res.map(normalizeTrack);
-        // Filter out the current track AND try to diversify (not all from same artist)
-        const seen = new Set();
+        
+        const semanticSeen = new Set();
         const diverse = [];
+        
+        const getSemanticSlug = (t) => {
+          if (!t) return '';
+          const name = t.name || '';
+          const artist = t.artist || '';
+          const cleanName = name.toLowerCase()
+            .split('(')[0].split('-')[0].split('feat')[0].split('ft.')[0]
+            .replace(/remix|acoustic|sped up|slowed|reverb|cover|live|version|edit|video|official/g, '')
+            .replace(/[^a-z0-9]/g, '').trim();
+          const artistSlug = artist.toLowerCase().replace(/[^a-z0-9]/g, '').trim();
+          return `${cleanName}-${artistSlug}`;
+        };
+
+        const currentSlug = getSemanticSlug(currentTrack);
+        semanticSeen.add(currentSlug);
+
         for (const t of normalized) {
           if (t.id === currentTrack.id) continue;
-          // Allow max 2 tracks per artist for diversity
-          const artistCount = diverse.filter(d => d.artist === t.artist).length;
-          if (artistCount < 2 && !seen.has(t.id)) {
-            seen.add(t.id);
+          
+          const slug = getSemanticSlug(t);
+          if (semanticSeen.has(slug)) continue;
+
+          // Artist Diversity: Max 1 similar track per artist to keep rail fresh
+          const artistSlug = t.artist.toLowerCase().replace(/[^a-z0-9]/g, '').trim();
+          const artistCount = diverse.filter(d => d.artist.toLowerCase().replace(/[^a-z0-9]/g, '').trim() === artistSlug).length;
+          
+          if (artistCount < 1 && !semanticSeen.has(slug)) {
+            semanticSeen.add(slug);
             diverse.push(t);
           }
           if (diverse.length >= 6) break;
@@ -158,7 +185,7 @@ const FullScreenPlayer = ({ isOpen, onClose }) => {
                       <span className="fp-rail-artist">{track.artist}</span>
                     </div>
                     <div className="fp-rail-actions">
-                      <button className="fp-rail-action-btn" title="Add to Queue" onClick={() => addToQueue(track)}>
+                      <button className="fp-rail-action-btn" title="Add to Queue" onClick={() => { addToQueue(track); addToast('Added to Queue'); }}>
                         <Plus size={14} />
                       </button>
                       <button className="fp-rail-action-btn" title="More" onClick={() => setActiveMenu(activeMenu === track.id ? null : track.id)}>
@@ -166,7 +193,7 @@ const FullScreenPlayer = ({ isOpen, onClose }) => {
                       </button>
                       {activeMenu === track.id && (
                         <div className="fp-rail-menu glass-panel">
-                          <button onClick={() => { addToQueue(track); setActiveMenu(null); }}>
+                          <button onClick={() => { addToQueue(track); addToast('Added to Queue'); setActiveMenu(null); }}>
                             <Plus size={14} /> Add to Queue
                           </button>
                           <button onClick={() => { setActiveMenu(null); setShowQueue(true); }}>
@@ -223,7 +250,13 @@ const FullScreenPlayer = ({ isOpen, onClose }) => {
 
             {/* Controls */}
             <div className="fp-controls">
-              <button className="fp-btn secondary" title="Shuffle"><Shuffle size={20} /></button>
+                <button 
+                  className={`fp-btn secondary ${isShuffle ? 'active' : ''}`} 
+                  title="Shuffle" 
+                  onClick={toggleShuffle}
+                >
+                  <Shuffle size={20} color={isShuffle ? 'var(--accent-primary)' : 'white'} />
+                </button>
               <button className="fp-btn" onClick={playPrev}><SkipBack size={28} fill="white" /></button>
               <button className={`fp-btn primary ${isLoadingAudio ? 'loading-pulse' : ''}`} onClick={togglePlay} disabled={isLoadingAudio}>
                 {isLoadingAudio ? (
@@ -235,12 +268,22 @@ const FullScreenPlayer = ({ isOpen, onClose }) => {
                 )}
               </button>
               <button className="fp-btn" onClick={playNext}><SkipForward size={28} fill="white" /></button>
-              <button className="fp-btn secondary" title="Repeat"><Repeat size={20} /></button>
+                <button 
+                  className={`fp-btn secondary ${repeatMode !== 'none' ? 'active' : ''}`} 
+                  title={repeatMode === 'one' ? 'Repeat One' : 'Repeat All'} 
+                  onClick={toggleRepeat}
+                >
+                  {repeatMode === 'one' ? <Repeat size={20} color="var(--accent-primary)" /> : <Repeat size={20} color={repeatMode === 'all' ? 'var(--accent-primary)' : 'white'} />}
+                  {repeatMode === 'one' && <span className="repeat-badge">1</span>}
+                </button>
             </div>
 
             {/* Bottom actions */}
             <div className="fp-bottom-actions">
-              <button className={`fp-btn secondary ${liked ? 'liked' : ''}`} onClick={() => setLiked(!liked)}>
+              <button className={`fp-btn secondary ${liked ? 'liked' : ''}`} onClick={() => {
+                toggleLike(currentTrack);
+                addToast(liked ? 'Removed from Favorites' : 'Added to Favorites', liked ? 'info' : 'success', '#ff4081');
+              }}>
                 <Heart size={22} fill={liked ? '#ff4081' : 'none'} color={liked ? '#ff4081' : 'white'} />
               </button>
               <button className={`fp-btn secondary ${showLyrics ? 'active' : ''}`} title="Lyrics" onClick={() => setShowLyrics(!showLyrics)}>

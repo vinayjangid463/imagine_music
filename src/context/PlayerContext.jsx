@@ -3,8 +3,41 @@ import YouTube from 'react-youtube';
 import { analytics } from '../services/analytics';
 import { searchYouTubeVideoId } from '../services/youtube';
 import { auth } from '../services/auth';
+import { searchTracks, getSimilarTracks, normalizeTrack, getTracksByGenre } from '../services/deezer';
 
 const PlayerContext = createContext(null);
+
+// ─── YouTube Video ID Cache (LRU, 50 entries) ───
+const ytCache = new Map();
+const YT_CACHE_MAX = 50;
+const getCachedVideoId = async (name, artist) => {
+  const key = `${name}::${artist}`.toLowerCase();
+  if (ytCache.has(key)) {
+    const val = ytCache.get(key);
+    ytCache.delete(key);
+    ytCache.set(key, val); // Move to end (most recent)
+    return val;
+  }
+  const vidId = await searchYouTubeVideoId(name, artist);
+  if (vidId) {
+    if (ytCache.size >= YT_CACHE_MAX) {
+      const oldest = ytCache.keys().next().value;
+      ytCache.delete(oldest);
+    }
+    ytCache.set(key, vidId);
+  }
+  return vidId;
+};
+
+// ─── Fisher-Yates Shuffle (unbiased) ───
+const fisherYatesShuffle = (arr) => {
+  const shuffled = [...arr];
+  for (let i = shuffled.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+  }
+  return shuffled;
+};
 
 export const usePlayer = () => useContext(PlayerContext);
 
@@ -26,22 +59,44 @@ export const PlayerProvider = ({ children }) => {
     try { const saved = localStorage.getItem('aura_volume'); return saved ? parseFloat(saved) : 0.8; } catch { return 0.8; }
   });
   const [muted, setMuted] = useState(false);
+  const [isShuffle, setIsShuffle] = useState(() => {
+    try { return localStorage.getItem('aura_shuffle') === 'true'; } catch { return false; }
+  });
+  const [repeatMode, setRepeatMode] = useState(() => {
+    try { return localStorage.getItem('aura_repeat') || 'none'; } catch { return 'none'; } // none, one, all
+  });
   
   // YouTube Player State
   const [youtubeVideoId, setYoutubeVideoId] = useState(() => {
-    try { return localStorage.getItem('aura_youtubeVideoId') || null; } catch { return null; }
+    try { return localStorage.getItem('aura_ytVidId'); } catch { return null; }
   });
   const ytPlayerRef = useRef(null);
   const progressTimerRef = useRef(null);
   const playtimeRef = useRef(null);
+  const originalQueueRef = useRef([]); // Backup for un-shuffling
   const [isLoadingAudio, setIsLoadingAudio] = useState(false);
 
   // Save state to localStorage
-  useEffect(() => { try { localStorage.setItem('aura_currentTrack', JSON.stringify(currentTrack)); } catch {} }, [currentTrack]);
+  useEffect(() => { try { localStorage.setItem('aura_currentTrack', currentTrack ? JSON.stringify(currentTrack) : ''); } catch {} }, [currentTrack]);
   useEffect(() => { try { localStorage.setItem('aura_queue', JSON.stringify(queue)); } catch {} }, [queue]);
   useEffect(() => { try { localStorage.setItem('aura_history', JSON.stringify(history)); } catch {} }, [history]);
   useEffect(() => { try { localStorage.setItem('aura_volume', volume.toString()); } catch {} }, [volume]);
-  useEffect(() => { if(youtubeVideoId) { try { localStorage.setItem('aura_youtubeVideoId', youtubeVideoId); } catch {} } }, [youtubeVideoId]);
+  useEffect(() => { try { localStorage.setItem('aura_shuffle', isShuffle.toString()); } catch {} }, [isShuffle]);
+  useEffect(() => { try { localStorage.setItem('aura_repeat', repeatMode); } catch {} }, [repeatMode]);
+  useEffect(() => { try { if (youtubeVideoId) localStorage.setItem('aura_ytVidId', youtubeVideoId); } catch {} }, [youtubeVideoId]);
+
+  // Handle restoring progress upon refresh if track exists
+  useEffect(() => {
+    if (currentTrack && youtubeVideoId) {
+      // We don't auto-play to avoid browser blocking, but state is ready
+      setIsLoadingAudio(false);
+    }
+    // Cleanup all intervals on unmount to prevent memory leaks
+    return () => {
+      if (progressTimerRef.current) clearInterval(progressTimerRef.current);
+      if (playtimeRef.current) clearInterval(playtimeRef.current);
+    };
+  }, []);
 
   // Volume/mute sync for YouTube
   useEffect(() => {
@@ -104,8 +159,12 @@ export const PlayerProvider = ({ children }) => {
     // If it's the same track and it's already playing, just toggle
     if (currentTrack?.id === track.id) {
       if (ytPlayerRef.current) {
-        if (isPlaying) ytPlayerRef.current.pauseVideo();
-        else ytPlayerRef.current.playVideo();
+        try {
+          if (isPlaying) ytPlayerRef.current.pauseVideo();
+          else ytPlayerRef.current.playVideo();
+        } catch (e) {
+          console.warn('[Player] Toggle failed:', e);
+        }
         setIsPlaying(!isPlaying);
       }
       return;
@@ -116,7 +175,9 @@ export const PlayerProvider = ({ children }) => {
       try {
         ytPlayerRef.current.stopVideo();
         ytPlayerRef.current.clearVideo();
-      } catch (e) {}
+      } catch (e) {
+        // Player may already be destroyed — safe to ignore
+      }
     }
     setIsPlaying(false);
     setYoutubeVideoId(null);
@@ -154,7 +215,7 @@ export const PlayerProvider = ({ children }) => {
     }, 15000);
 
     try {
-      const vidId = await searchYouTubeVideoId(track.name, track.artist);
+      const vidId = await getCachedVideoId(track.name, track.artist);
       clearTimeout(loadTimeout);
       if (vidId) {
         setYoutubeVideoId(vidId);
@@ -165,6 +226,7 @@ export const PlayerProvider = ({ children }) => {
       }
     } catch (e) {
       console.error('[Player] Play error:', e);
+      clearTimeout(loadTimeout);
       setIsLoadingAudio(false);
       setIsPlaying(false);
     }
@@ -172,25 +234,138 @@ export const PlayerProvider = ({ children }) => {
 
   const togglePlay = useCallback(() => {
     if (!currentTrack || !ytPlayerRef.current) return;
-    if (isPlaying) { 
-      ytPlayerRef.current.pauseVideo();
-    } else { 
-      ytPlayerRef.current.playVideo(); 
+    try {
+      if (isPlaying) { 
+        ytPlayerRef.current.pauseVideo();
+      } else { 
+        ytPlayerRef.current.playVideo(); 
+      }
+    } catch (e) {
+      console.warn('[Player] Toggle play failed:', e);
     }
     // State is managed by onStateChange, but we proactively toggle for UI snappiness
     setIsPlaying(p => !p);
   }, [currentTrack, isPlaying]);
 
-  const playNext = useCallback(() => {
+  const toggleShuffle = useCallback(() => {
+    setIsShuffle(prev => {
+      const newVal = !prev;
+      if (newVal && queue.length > 0) {
+        // Turning ON: Backup original order, apply Fisher-Yates shuffle
+        originalQueueRef.current = [...queue];
+        setQueue(fisherYatesShuffle(queue));
+      } else if (!newVal && originalQueueRef.current.length > 0) {
+        // Turning OFF: Restore original order, filtered by what's still in queue
+        const currentIds = new Set(queue.map(t => t.id));
+        const restored = originalQueueRef.current.filter(t => currentIds.has(t.id));
+        setQueue(restored.length > 0 ? restored : queue);
+        originalQueueRef.current = [];
+      }
+      return newVal;
+    });
+  }, [queue]);
+
+  const toggleRepeat = useCallback(() => {
+    setRepeatMode(prev => {
+      let next;
+      if (prev === 'none') next = 'all';
+      else if (prev === 'all') next = 'one';
+      else next = 'none';
+      analytics.trackRepeatToggle(next);
+      return next;
+    });
+  }, []);
+
+  const playNext = useCallback(async () => {
+    if (repeatMode === 'one' && currentTrack) {
+      if (ytPlayerRef.current) ytPlayerRef.current.seekTo(0);
+      setIsPlaying(true);
+      return;
+    }
+
     if (queue.length > 0) {
       const [next, ...rest] = queue;
       setQueue(rest);
       play(next);
+    } else if (repeatMode === 'all' && history.length > 0) {
+      // Loop: Re-add history to queue and play first
+      const reversedHistory = [...history].reverse();
+      const [first, ...rest] = reversedHistory;
+      setQueue(rest);
+      setHistory([]); // Reset history when looping to avoid infinite stack
+      play(first);
     } else {
-      setIsPlaying(false);
-      if (ytPlayerRef.current) ytPlayerRef.current.stopVideo();
+      // Smart Auto-play v2.1 — Flawless Genre Consistency & Quality Control
+      if (currentTrack) {
+        try {
+          setIsLoadingAudio(true);
+          // Use search instead of just similar-artist to get better genre-matched results
+          const genreQuery = currentTrack.genre || currentTrack.artist || 'popular';
+          const raw = await searchTracks(genreQuery, 40); 
+          
+          const cleanCurrentName = currentTrack.name.toLowerCase().split('(')[0].trim();
+          
+          const filtered = raw.map(normalizeTrack).filter(t => {
+            const lowName = t.name.toLowerCase();
+            const lowCleanName = lowName.split('(')[0].trim();
+            
+            // 1. No same song (even by different artists per user request)
+            if (lowCleanName === cleanCurrentName) return false;
+            
+            // 2. Strict Quality Control (No remixes, lofi, reverb, etc.)
+            const banned = ['remix', 'lofi', 'prod by', 'cover', 'reverb', 'slowed', '8d', 'mashup', 'tribute'];
+            if (banned.some(word => lowName.includes(word))) return false;
+            
+            return true;
+          });
+
+          if (filtered.length > 0) {
+            // Randomize and pick a diverse selection
+            const shuffled = filtered.sort(() => Math.random() - 0.5);
+            
+            // Ensure artist and title diversity in the first few tracks
+            const seenArtists = new Set();
+            const seenTitles = new Set();
+            const finalPicks = [];
+            
+            for (const t of shuffled) {
+              const cleanName = t.name.toLowerCase().split('(')[0].trim();
+              if (!seenArtists.has(t.artist) && !seenTitles.has(cleanName)) {
+                finalPicks.push(t);
+                seenArtists.add(t.artist);
+                seenTitles.add(cleanName);
+              }
+              if (finalPicks.length >= 15) break; 
+            }
+
+            // Fallback: If we couldn't find enough diverse tracks, just take what we have
+            if (finalPicks.length < 5) {
+              for (const t of shuffled) {
+                if (finalPicks.length >= 15) break;
+                if (!finalPicks.some(p => p.id === t.id)) finalPicks.push(t);
+              }
+            }
+
+            const nextUp = finalPicks.length > 0 ? finalPicks[0] : shuffled[0];
+            const remaining = finalPicks.length > 1 ? finalPicks.slice(1) : shuffled.slice(1, 15);
+            
+            setQueue(remaining);
+            play(nextUp);
+          } else {
+            // Fallback to top hits
+            const top = await getTracksByGenre('popular', 10);
+            const [first, ...rest] = top.map(normalizeTrack);
+            setQueue(rest);
+            play(first);
+          }
+        } catch (err) {
+          console.error('[Player] Smart play failed:', err);
+        } finally {
+          setIsLoadingAudio(false);
+        }
+      }
     }
-  }, [queue, play]);
+  }, [queue, history, play, isShuffle, repeatMode, currentTrack]);
 
   const playPrev = useCallback(() => {
     // If we're more than 3 seconds in, restart current track
@@ -239,7 +414,11 @@ export const PlayerProvider = ({ children }) => {
 
   const seek = useCallback((time) => {
     if (ytPlayerRef.current) {
-      ytPlayerRef.current.seekTo(time);
+      try {
+        ytPlayerRef.current.seekTo(time);
+      } catch (e) {
+        console.warn('[Player] Seek failed:', e);
+      }
       setProgress(time);
     }
   }, []);
@@ -247,7 +426,9 @@ export const PlayerProvider = ({ children }) => {
   const value = {
     currentTrack, isPlaying, queue, history,
     showQueue, progress, duration, volume, muted, isLoadingAudio,
+    isShuffle, repeatMode,
     play, togglePlay, playNext, playPrev,
+    toggleShuffle, toggleRepeat,
     addToQueue, removeFromQueue, clearQueue,
     playAll, addAllToQueue,
     seek, setVolume, setMuted: () => setMuted(m => !m),

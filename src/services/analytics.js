@@ -82,6 +82,13 @@ export const analytics = {
     save(store);
   },
 
+  /** Track repeat toggle */
+  trackRepeatToggle(mode) {
+    const store = getStore();
+    // For now just ensure it doesn't crash, could track in a history later
+    save(store);
+  },
+
   /** Get all analytics data */
   getData() {
     return getStore();

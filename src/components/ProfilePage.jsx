@@ -1,11 +1,13 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { usePlayer } from '../context/PlayerContext';
+import { useToast } from '../context/ToastContext';
 import { Camera, LogOut, Heart, Mic, Clock, Edit2, Check, X, Crown, ChevronRight, ListMusic, Plus, Play, ListPlus } from 'lucide-react';
 
 const ProfilePage = ({ isOpen, onClose }) => {
-  const { user, isGuest, updateProfile, upgradeGuest, logout, playtime, likedSongs, shazamHistory, playlists, createPlaylist, addTrackToPlaylist, recentlyPlayed } = useAuth();
+  const { user, isGuest, updateProfile, upgradeGuest, logout, playtime, likedSongs, shazamHistory, playlists, createPlaylist, addTrackToPlaylist, recentlyPlayed, setShowAuthModal } = useAuth();
   const { play, addToQueue, currentTrack } = usePlayer();
+  const { addToast } = useToast();
   const [isEditing, setIsEditing] = useState(false);
   const [editName, setEditName] = useState('');
   const fileInputRef = useRef(null);
@@ -110,7 +112,11 @@ const ProfilePage = ({ isOpen, onClose }) => {
                       <div className="p-hist-main">
                         <h5>{track.name}</h5><span>{track.artist}</span>
                       </div>
-                      <Plus size={18} color="#00e5ff" />
+                      <Plus size={18} color="#00e5ff" onClick={(e) => {
+                        e.stopPropagation();
+                        addTrackToPlaylist(targetPlaylist.id, track);
+                        addToast(`Added to ${targetPlaylist.name}`);
+                      }} />
                     </div>
                   ))}
                 </div>
@@ -129,7 +135,11 @@ const ProfilePage = ({ isOpen, onClose }) => {
                       <div className="p-hist-main">
                         <h5>{track.name}</h5><span>{track.artist}</span>
                       </div>
-                      <Plus size={18} color="#00e5ff" />
+                      <Plus size={18} color="#00e5ff" onClick={(e) => {
+                        e.stopPropagation();
+                        addTrackToPlaylist(targetPlaylist.id, track);
+                        addToast(`Added to ${targetPlaylist.name}`);
+                      }} />
                     </div>
                   ))}
                 </div>
@@ -207,7 +217,7 @@ const ProfilePage = ({ isOpen, onClose }) => {
                       <button onClick={(e) => { e.stopPropagation(); play(track); }} className="p-edit-icon" title="Play">
                         <Play fill={currentTrack?.id === track.id ? '#00e5ff' : 'currentColor'} size={14} color={currentTrack?.id === track.id ? '#00e5ff' : "inherit"} />
                       </button>
-                      <button onClick={(e) => { e.stopPropagation(); addToQueue(track); }} className="p-edit-icon" title="Push to Queue">
+                      <button onClick={(e) => { e.stopPropagation(); addToQueue(track); addToast('Added to Queue'); }} className="p-edit-icon" title="Push to Queue">
                         <ListPlus size={14} />
                       </button>
                     </div>
@@ -285,7 +295,7 @@ const ProfilePage = ({ isOpen, onClose }) => {
             <div className="p-upgrade-content">
               <h4>Guest Session Active</h4>
               <p>Your history and likes will be lost in {Math.floor((user.guestExpiresAt - Date.now())/60000)} minutes.</p>
-              <button onClick={() => { onClose(); /* Trigger signup modal externally via AuthContext flow */ }} className="btn-upgrade-glow">
+              <button onClick={() => { onClose(); setShowAuthModal(true); }} className="btn-upgrade-glow">
                 Save Account <ArrowRight size={14} />
               </button>
             </div>
@@ -397,9 +407,20 @@ const ProfilePage = ({ isOpen, onClose }) => {
                         </div>
                         <div className="p-hist-main">
                           <h5 style={{ fontSize: '1.1rem', marginBottom: '0.2rem' }}>{pl.name}</h5>
-                          <span style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', opacity: 0.8 }}><Music2 size={12} /> {pl.tracks.length} songs • {formatPlaytime(totalDuration)}</span>
+                          <span style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', opacity: 0.8 }}><Music size={12} /> {pl.tracks.length} songs • {formatPlaytime(totalDuration)}</span>
                         </div>
-                        <ChevronRight size={20} color="rgba(255,255,255,0.2)" />
+                        <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                          {pl.tracks.length > 0 && (
+                            <button 
+                              onClick={(e) => { e.stopPropagation(); playAll(pl.tracks); addToast(`Playing ${pl.name}`); }}
+                              className="p-edit-icon"
+                              title="Play Playlist"
+                            >
+                              <Play size={16} fill="currentColor" />
+                            </button>
+                          )}
+                          <ChevronRight size={20} color="rgba(255,255,255,0.2)" />
+                        </div>
                       </div>
                     );
                   })}

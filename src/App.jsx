@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Search, Upload, Music, Sparkles, X, Mic, MicOff, PlayCircle, PlusCircle, Headphones, Clock } from 'lucide-react';
+import { Search, Upload, Music, Sparkles, X, Mic, MicOff, PlayCircle, PlusCircle, Headphones, Clock, Heart, ListPlus, ChevronRight, MessageSquare, Send, ArrowLeft, User } from 'lucide-react';
 import { searchTracks, getTracksByGenre, getSimilarTracks, normalizeTrack } from './services/deezer';
-import { analyzeImageForMusic, analyzeTasteForRecommendations, routeVoiceIntent } from './services/ai';
+import { analyzeImageForMusic, analyzeTasteForRecommendations, routeVoiceIntent, getVibeMatchesForTrack, generateCaptionForImage } from './services/ai';
 import { analytics } from './services/analytics';
 import { usePlayer } from './context/PlayerContext';
 import { useAuth } from './context/AuthContext';
@@ -10,8 +10,14 @@ import AudioPlayer from './components/AudioPlayer';
 import FullScreenPlayer from './components/FullScreenPlayer';
 import AuthModal from './components/AuthModal';
 import ProfilePage from './components/ProfilePage';
+import VoiceOverlay, { FloatingMicButton } from './components/VoiceOverlay';
+import ShazamSection from './components/ShazamSection';
+import ImageAISection from './components/ImageAISection';
+import TrendingSection, { TrendingFullPage } from './components/TrendingSection';
 import { TRENDING_BOLLYWOOD, TRENDING_INTERNATIONAL } from './services/trending';
 import { voiceAssistant } from './services/voiceAssistant';
+import { identifyWithShazam } from './services/shazam';
+import Toast from './components/Toast';
 import './index.css';
 
 const GENRES = [
@@ -21,26 +27,105 @@ const GENRES = [
   'Bollywood', 'Afrobeats', 'Trap', 'Drill'
 ];
 
-const removeDuplicates = (tracks) => {
+const getCleanTitle = (name) => {
+  if (!name) return "";
+  return name.toLowerCase()
+    .split('(')[0].split('-')[0].split('feat')[0].split('ft.')[0].split('with')[0]
+    .replace(/\b(remix|dance mix|mix|acoustic|sped up|slowed|reverb|cover|live|version|edit|video|official|lyrics|instrumental|karaoke|tribute|rendition|vocal|piano|strings|orchestra|quartet|jazz|lofi|lullaby|punjabi|hindi|bengali|tamil|telugu|kannada|malayalam|marathi|gujarati|bhojpuri|original|soundtrack|from the|main|full)\b/gi, '')
+    .replace(/[^a-z0-9]/g, '')
+    .trim();
+};
+
+const removeDuplicates = (tracks, maxPerArtist = 3, strictName = false) => {
   const seen = new Set();
+  const semanticSeen = new Set();
+  const artistCounts = {};
+
   return tracks.filter(t => {
     if (!t || (!t.id && !t.name)) return false;
-    // Create a slug for the song and artist to find semantic duplicates
-    const slug = `${t.name}-${t.artist}`.toLowerCase().replace(/[^a-z0-9]/g, '').trim();
-    if (seen.has(slug) || (t.id && seen.has(t.id))) return false;
-    seen.add(slug);
+    
+    // 1. Exact ID check
+    if (t.id && seen.has(t.id)) return false;
+    
+    // 2. Semantic Slug
+    const cleanName = getCleanTitle(t.name);
+    const artistSlug = (t.artist || "").toLowerCase().replace(/[^a-z0-9]/g, '').trim();
+    
+    // If strictName is true, we ONLY care about the song name uniqueness (ignoring artist)
+    const semanticSlug = strictName ? cleanName : `${cleanName}-${artistSlug}`;
+    
+    if (semanticSeen.has(semanticSlug)) return false;
+
+    // 3. Artist Diversity Check
+    const count = artistCounts[artistSlug] || 0;
+    if (maxPerArtist && count >= maxPerArtist) return false;
+
     if (t.id) seen.add(t.id);
+    semanticSeen.add(semanticSlug);
+    artistCounts[artistSlug] = count + 1;
     return true;
   });
 };
 
+/** Neural Priority Sorting Helper */
+const sortNeuralPriority = (tracks, query) => {
+  const qLower = query.toLowerCase().trim();
+  const qClean = qLower.replace(/[^a-z0-9]/g, '');
+  const SUPERSTARS = ['the weeknd', 'pritam', 'arijit singh', 'justin bieber', 'drake', 'taylor swift', 'ed sheeran', 'post malone', 'dua lipa', 'badshah', 'diljit dosanjh', 'shreya ghoshal', 'vishal mishra', 'sidhu moose wala', 'yo yo honey singh', 'ariana grande', 'bruno mars', 'ar rahman', 'anirudh ravichander'];
+  const COVER_INDICATORS = ['piano', 'lofi', 'lullaby', 'cover', 'instrumental', 'karaoke', 'trio', 'smooth jazz', 'fruits music', 'rockabye', 'relaxing', 'quartet', 'string', 'orchestra', 'tribute', 'rendition', 'vocal', 'jazz all stars', 'vitamin', 'pop hits'];
+
+  return tracks.sort((a, b) => {
+    const aName = a.name.toLowerCase();
+    const bName = b.name.toLowerCase();
+    const aArtist = a.artist.toLowerCase();
+    const bArtist = b.artist.toLowerCase();
+    
+    let aScore = 0;
+    let bScore = 0;
+
+    // 1. Semantic Title Match (Handles "Starboy feat. Daft Punk" vs "Starboy")
+    const aClean = getCleanTitle(aName);
+    const bClean = getCleanTitle(bName);
+    if (aClean === qClean) aScore += 500;
+    if (bClean === qClean) bScore += 500;
+
+    // 1b. Bonus for shorter (original) title if both match cleans
+    if (aClean === qClean && aName.length <= bName.length) aScore += 50;
+    if (bClean === qClean && bName.length <= aName.length) bScore += 50;
+
+    // 2. Superstar Boost
+    const cleanAArtist = aArtist.replace(/[^a-z]/g, '');
+    const cleanBArtist = bArtist.replace(/[^a-z]/g, '');
+    if (SUPERSTARS.some(s => cleanAArtist.includes(s.replace(/[^a-z]/g, '')))) aScore += 200;
+    if (SUPERSTARS.some(s => cleanBArtist.includes(s.replace(/[^a-z]/g, '')))) bScore += 200;
+
+    // 3. Cover Penalty
+    if (COVER_INDICATORS.some(c => aArtist.includes(c) || aName.includes(c))) aScore -= 1000;
+    if (COVER_INDICATORS.some(c => bArtist.includes(c) || bName.includes(c))) bScore -= 1000;
+
+    // 4. "Original" vs "Remix" Check
+    const aIsRemix = /remix|acoustic|live|edit|slowed|sped up|reverb/i.test(a.name);
+    const bIsRemix = /remix|acoustic|live|edit|slowed|sped up|reverb/i.test(b.name);
+    if (!aIsRemix) aScore += 50;
+    if (!bIsRemix) bScore += 50;
+
+    // 5. Keyword inclusion
+    if (aName.includes(qLower) || aArtist.includes(qLower)) aScore += 20;
+    if (bName.includes(qLower) || bArtist.includes(qLower)) bScore += 20;
+
+    return bScore - aScore;
+  });
+};
+
 function App() {
-  const { user, isGuest, guestTimeLeft, addShazamSearch, likedSongs, recentlyPlayed, toggleLike, isLiked, playlists, createPlaylist, addTrackToPlaylist, searchHistory, addSearchQuery } = useAuth();
+  const { user, isGuest, guestTimeLeft, addShazamSearch, likedSongs, recentlyPlayed, toggleLike, isLiked, playlists, createPlaylist, addTrackToPlaylist, searchHistory, addSearchQuery, setShowAuthModal } = useAuth();
   const [showProfile, setShowProfile] = useState(false);
   const [query, setQuery] = useState('');
   const [mode, setMode] = useState('search');
   const [loading, setLoading] = useState(false);
   const [results, setResults] = useState([]);
+  const [searchResults, setSearchResults] = useState([]); // Section 1: Direct search matches
+  const [vibeResults, setVibeResults] = useState([]);     // Section 2: Songs Like This
   const [resultTitle, setResultTitle] = useState('');
   const [selectedGenre, setSelectedGenre] = useState('');
   const [showFullPlayer, setShowFullPlayer] = useState(false);
@@ -57,18 +142,25 @@ function App() {
 
   const [isListening, setIsListening] = useState(false);
   const [shazamStatus, setShazamStatus] = useState('');
-  const [isSyncing, setIsSyncing] = useState(false);
   const [showTrendingPage, setShowTrendingPage] = useState(null); // 'bollywood' | 'international' | null
   const [isVoiceActive, setIsVoiceActive] = useState(false);
   const [voiceTranscript, setVoiceTranscript] = useState('');
+  const [voiceStatus, setVoiceStatus] = useState('listening'); // 'listening' | 'thinking' | 'executing'
+  const [isSyncing, setIsSyncing] = useState(false); // Bug fix: was missing — called but never declared
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
 
-  const { play, playAll, addAllToQueue, currentTrack, togglePlay, playNext, playPrev, isPlaying } = usePlayer();
+  const { play, playAll, addAllToQueue, addToQueue, currentTrack, togglePlay, playNext, playPrev, isPlaying, toggleShuffle, toggleRepeat } = usePlayer();
+  const playingRef = useRef(isPlaying);
+  useEffect(() => { playingRef.current = isPlaying; }, [isPlaying]);
+  const transcriptRef = useRef(voiceTranscript);
+  useEffect(() => { transcriptRef.current = voiceTranscript; }, [voiceTranscript]);
 
   const [recommendations, setRecommendations] = useState([]);
   const [loadingRecs, setLoadingRecs] = useState(false);
-  const [hasFetchedRecs, setHasFetchedRecs] = useState(false);
+  const [recsBatchId, setRecsBatchId] = useState(0); // Used to trigger re-fetches
+  const [toasts, setToasts] = useState([]);
+  const [aiLimitedMode, setAiLimitedMode] = useState(false);
 
   // --- Image AI Captions ---
   const [captions, setCaptions] = useState([]);
@@ -80,129 +172,261 @@ function App() {
 
   useEffect(() => { analytics.trackSession(); }, []);
 
+  const addToast = (message, type = 'success', color) => {
+    const id = Date.now();
+    setToasts(prev => [...prev, { id, message, type, color }]);
+  };
+
+  // --- Keyboard Shortcuts ---
   useEffect(() => {
-    if (user && !loading && results.length === 0 && !resultTitle && (!hasFetchedRecs && !loadingRecs)) {
-      if (likedSongs.length > 0 || recentlyPlayed.length > 0 || searchHistory.length > 0) {
+    const handleGlobalKeyDown = (e) => {
+      // Don't trigger if user is typing in the search bar or input fields
+      if (document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA')) {
+        return;
+      }
+      
+      if (e.key === 'ArrowRight' || e.key === '>') {
+        playNext();
+      } else if (e.key === 'ArrowLeft' || e.key === '<') {
+        playPrev();
+      }
+    };
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
+  }, [playNext, playPrev]);
+
+  useEffect(() => {
+    // Recommendations logic: Trigger on interaction signals or manual refresh
+    if (user && !loading && (likedSongs.length > 0 || recentlyPlayed.length > 0 || searchHistory.length > 0)) {
+      // We only fetch if recommendations are empty or we want to force an update (recsBatchId)
+      if (recommendations.length === 0 || recsBatchId > 0) {
         setLoadingRecs(true);
-        setHasFetchedRecs(true);
         analyzeTasteForRecommendations(likedSongs, recentlyPlayed, searchHistory).then(async (queries) => {
           if (!queries.length) { setLoadingRecs(false); return; }
           const allTracks = [];
-          const seenIds = new Set();
-          const searchPromises = queries.map(q => searchTracks(q, 1).catch(() => []));
+          // Fetch 2 candidate tracks per AI query for better diversity
+          const searchPromises = queries.map(q => searchTracks(q, 2).catch(() => []));
           const resultsArray = await Promise.all(searchPromises);
-            resultsArray.forEach(raw => {
-              if (raw[0]) allTracks.push(normalizeTrack(raw[0]));
+          resultsArray.forEach(raw => {
+            raw.forEach(track => {
+              if (track) allTracks.push(normalizeTrack(track));
             });
-            setRecommendations(removeDuplicates(allTracks));
-            setLoadingRecs(false);
           });
-        }
+          // Apply semantic deduplication and limit to max 2 tracks per artist for a balanced feed
+          setRecommendations(removeDuplicates(allTracks, 2));
+          setLoadingRecs(false);
+          setRecsBatchId(0); // Reset after fetch
+        });
       }
-    }, [user, likedSongs, recentlyPlayed, searchHistory, loading, results.length, resultTitle, hasFetchedRecs, loadingRecs]);
+    }
+  }, [user, likedSongs.length, recentlyPlayed.length, searchHistory.length, loading, recsBatchId]);
 
-  // --- Voice Assistant Integration ---
+  // --- Refs for latest values (avoids stale closures in voice callbacks) ---
+  const currentTrackRef = useRef(currentTrack);
+  const likedSongsRef = useRef(likedSongs);
+  const modeRef = useRef(mode);
+  useEffect(() => { currentTrackRef.current = currentTrack; }, [currentTrack]);
+  useEffect(() => { likedSongsRef.current = likedSongs; }, [likedSongs]);
+  useEffect(() => { modeRef.current = mode; }, [mode]);
+
+  // --- Voice Assistant Integration (runs once, uses refs for latest state) ---
   useEffect(() => {
+    voiceAssistant.onTranscript = (text) => setVoiceTranscript(text);
+    voiceAssistant.onStatusUpdate = (s) => setVoiceStatus(s);
+
     voiceAssistant.onWakeWord = () => {
       setIsVoiceActive(true);
-      setVoiceTranscript('Listening for "Imagine Music"...');
-      setTimeout(() => {
-        setIsVoiceActive(prev => {
-          if (prev && voiceTranscript === 'Listening for "Imagine Music"...') return false;
-          return prev;
-        });
-      }, 7000);
+      setVoiceStatus('listening');
+      setVoiceTranscript('');
+      window.speechSynthesis?.cancel();
     };
 
     voiceAssistant.onCommand = async (command) => {
+      setVoiceStatus('executing');
       console.log('[App] Handling Voice Command:', command);
-      setVoiceTranscript(command);
+      
+      const displayCommand = command
+        .replace(/imagine\s*music/i, '')
+        .replace(/imagine\s*news/i, '')
+        .replace(/imagine/i, '')
+        .replace(/music/i, '')
+        .replace(/search\s*for/i, '')
+        .trim();
+      
+      setVoiceTranscript(`Imagine Voice: ${displayCommand || command}`);
       setIsVoiceActive(true);
       
-      const { intent, params } = await routeVoiceIntent(command);
-      console.log('[App] Voice Intent:', intent, params);
-
-      if (intent === 'shazam') {
-        setMode('shazam');
-        startProgressiveShazam();
-      } else if (intent === 'recommend' || intent === 'search' || intent === 'play_specific') {
+      try {
+        const { intent, params } = await routeVoiceIntent(command);
+        console.log('[App] Voice Intent:', intent, params);
         const queryToUse = params || command;
-        setQuery(queryToUse);
-        
-        if (intent === 'play_specific') {
-          setLoading(true);
-          searchTracks(queryToUse, 10).then(raw => {
-            const normalized = raw.map(normalizeTrack);
-            const removalRes = removeDuplicates(normalized);
-            if (removalRes.length > 0) {
-              play(removalRes[0], removalRes);
-              setVoiceTranscript(`Playing ${removalRes[0].name}...`);
-            } else {
-              setVoiceTranscript(`Couldn't find ${queryToUse}`);
+
+        switch (intent) {
+          case 'shazam':
+            voiceAssistant.speak('Sure, let me identify this song for you.');
+            setMode('shazam');
+            startShazam();
+            setTimeout(() => setIsVoiceActive(false), 2000);
+            break;
+          case 'search':
+          case 'recommend':
+            voiceAssistant.speak(`Searching vibes for ${queryToUse}.`);
+            setQuery(queryToUse);
+            handleVibeCheck(queryToUse);
+            setTimeout(() => { setIsVoiceActive(false); setVoiceStatus('listening'); }, 2000);
+            break;
+          case 'play_specific':
+            setLoading(true);
+            setQuery(queryToUse);
+            
+            searchTracks(queryToUse, 15).then(raw => {
+              const normalized = raw.map(normalizeTrack);
+              sortNeuralPriority(normalized, queryToUse);
+              const unique = removeDuplicates(normalized);
+
+              if (unique.length > 0) {
+                const target = unique[0];
+                setVoiceTranscript(`Playing ${target.name} by ${target.artist}`);
+                voiceAssistant.speak(`Playing ${target.name} now.`);
+                addToast(`Playing ${target.name}`, 'success', '#00e5ff');
+
+                getVibeMatchesForTrack(target.name, target.artist).then(async (vibeQueries) => {
+                  let vibeTracks = [];
+                  if (vibeQueries.length > 0) {
+                    const vibePromises = vibeQueries.slice(0, 10).map(vq => searchTracks(vq, 1).catch(() => []));
+                    const vibeResultsArray = await Promise.all(vibePromises);
+                    vibeResultsArray.forEach(vr => {
+                      if (vr[0]) vibeTracks.push(normalizeTrack(vr[0]));
+                    });
+                  }
+                  const filteredVibes = removeDuplicates(vibeTracks).filter(t => 
+                    getCleanTitle(t.name) !== getCleanTitle(target.name)
+                  );
+                  play(target, [target, ...filteredVibes]);
+                }).catch(() => {
+                  play(target, unique.slice(0, 5));
+                });
+                
+                addSearchQuery(queryToUse);
+              } else {
+                voiceAssistant.speak(`Sorry, I couldn't find ${queryToUse}.`);
+                setVoiceTranscript(`Couldn't find "${queryToUse}"`);
+                addToast(`Couldn't find "${queryToUse}"`, 'error');
+              }
+            }).finally(() => {
+              setLoading(false);
+              if (modeRef.current !== 'search') setMode('search');
+              setTimeout(() => setIsVoiceActive(false), 3000);
+            });
+            break;
+          case 'add_to_queue':
+            searchTracks(queryToUse, 5).then(raw => {
+              const normalized = raw.map(normalizeTrack);
+              const sorted = sortNeuralPriority(normalized, queryToUse);
+              const unique = removeDuplicates(sorted);
+
+              if (unique.length > 0) {
+                const target = unique[0];
+                addToQueue(target);
+                voiceAssistant.speak(`${target.name} by ${target.artist} is in queue now.`);
+                setVoiceTranscript(`Imagine Voice: Queued ${target.name}`);
+                addToast(`Queued ${target.name}`, 'info');
+              } else {
+                voiceAssistant.speak(`I couldn't find ${queryToUse} to add to your queue.`);
+              }
+            }).finally(() => {
+              setTimeout(() => setIsVoiceActive(false), 3000);
+            });
+            break;
+          case 'playback': {
+            const p = params;
+            if (p === 'pause' || p === 'stop') {
+              if (playingRef.current) togglePlay();
+              voiceAssistant.speak('Music paused.');
+              setVoiceTranscript('Imagine Voice: Music Paused.');
+            } else if (p === 'play' || p === 'resume') {
+              if (!playingRef.current) togglePlay();
+              voiceAssistant.speak('Resuming your music.');
+              setVoiceTranscript('Imagine Voice: Music Resumed.');
+            } else if (p === 'next') {
+              playNext();
+              voiceAssistant.speak('Playing next song.');
+              setVoiceTranscript('Imagine Voice: Skipping forward...');
+            } else if (p === 'previous') {
+              playPrev();
+              voiceAssistant.speak('Playing previous song.');
+              setVoiceTranscript('Imagine Voice: Going back...');
+            } else if (p === 'shuffle') {
+              toggleShuffle();
+              voiceAssistant.speak('Shuffle toggled.');
+              setVoiceTranscript('Imagine Voice: Shuffle toggled.');
+            } else if (p === 'repeat') {
+              toggleRepeat();
+              voiceAssistant.speak('Repeat mode updated.');
+              setVoiceTranscript('Imagine Voice: Repeat mode changed.');
             }
-          }).finally(() => setLoading(false));
-          if (mode !== 'search') setMode('search');
-        } else {
-          handleVibeCheck(queryToUse);
-        }
-      } else if (intent === 'playback') {
-        if (params === 'pause' || params === 'stop') {
-          if (isPlaying) togglePlay();
-          setVoiceTranscript('Music Paused.');
-        } else if (params === 'play' || params === 'resume') {
-          if (!isPlaying) togglePlay();
-          setVoiceTranscript('Music Resumed.');
-        } else if (params === 'next') {
-          playNext();
-          setVoiceTranscript('Skipping forward...');
-        } else if (params === 'previous') {
-          playPrev();
-          setVoiceTranscript('Going back...');
-        } else if (params === 'shuffle') {
-          // Assuming we want to shuffle the current queue or just toggle UI
-          setVoiceTranscript('Shuffle mode activated.');
-        }
-      } else if (intent === 'add_to_queue') {
-        const queryToUse = params || command;
-        setVoiceTranscript(`Finding "${queryToUse}"...`);
-        searchTracks(queryToUse, 1).then(raw => {
-          if (raw[0]) {
-            addToQueue(normalizeTrack(raw[0]));
-            setVoiceTranscript(`Added ${raw[0].title} to queue.`);
-          } else {
-            setVoiceTranscript(`Couldn't find ${queryToUse}`);
+            setTimeout(() => setIsVoiceActive(false), 2000);
+            break;
           }
-        });
-      } else if (intent === 'like') {
-        if (currentTrack) {
-          toggleLike(currentTrack);
-          setVoiceTranscript('Updated your favorites! ❤️');
-        } else {
-          setVoiceTranscript('Nothing is playing right now.');
+          case 'like':
+            if (currentTrackRef.current) {
+              toggleLike(currentTrackRef.current);
+              const isNowLiked = likedSongsRef.current.some(s => s.id === currentTrackRef.current.id);
+              const likeMsg = !isNowLiked ? 'Removed from favorites.' : 'Added to favorites!';
+              voiceAssistant.speak(likeMsg);
+              setVoiceTranscript(`Imagine Voice: ${likeMsg}`);
+            } else {
+              voiceAssistant.speak('Nothing is playing right now.');
+              setVoiceTranscript('Imagine Voice: Nothing is playing right now.');
+            }
+            setTimeout(() => setIsVoiceActive(false), 2000);
+            break;
+          default:
+            voiceAssistant.speak(`I heard "${displayCommand || command}" but I'm not sure what to do with that.`);
+            setVoiceTranscript(`Imagine Voice: Heard "${displayCommand || command}"`);
+            setTimeout(() => setIsVoiceActive(false), 3000);
         }
-      } else if (intent === 'image_ai') {
-        setMode('image');
+      } catch (err) {
+        console.error('[App] Voice command processing error:', err);
+        voiceAssistant.speak('Sorry, something went wrong. Please try again.');
+        setVoiceTranscript('Imagine Voice: Error processing command');
+        setTimeout(() => setIsVoiceActive(false), 2000);
       }
-      
-      setTimeout(() => setIsVoiceActive(false), 2500);
     };
 
-    voiceAssistant.onStatusChange = (status) => {
-      console.log('[App] Voice Recognition Status:', status);
+    voiceAssistant.onStatusChange = (active) => {
+      console.log('[App] Voice Recognition Active:', active);
     };
 
-    // We start the voice assistant. Browser will ask for permission on first interaction.
-    // The start() call is safe to repeat.
+    // Auto-start voice assistant on first user interaction (required by browsers)
     window.voiceAssistant = voiceAssistant;
+    let voiceStarted = false;
     const enableVoice = () => {
-      voiceAssistant.start();
-      window.removeEventListener('click', enableVoice);
+      if (!voiceStarted) {
+        voiceStarted = true;
+        voiceAssistant.start();
+        console.log('[App] Voice Assistant started via user interaction');
+      }
     };
-    window.addEventListener('click', enableVoice);
+    // Listen on multiple events to ensure it starts
+    window.addEventListener('click', enableVoice, { once: true });
+    window.addEventListener('keydown', enableVoice, { once: true });
+    window.addEventListener('touchstart', enableVoice, { once: true });
+
+    // Heartbeat: auto-recover if recognition drops
+    const heartbeat = setInterval(() => {
+      if (voiceAssistant.shouldBeListening && !voiceAssistant.isListening) {
+        console.warn('[Heartbeat] Voice Assistant lost. Restarting...');
+        voiceAssistant.start();
+      }
+    }, 15000);
 
     return () => {
       voiceAssistant.stop();
+      clearInterval(heartbeat);
       window.removeEventListener('click', enableVoice);
+      window.removeEventListener('keydown', enableVoice);
+      window.removeEventListener('touchstart', enableVoice);
     };
   }, []);
 
@@ -235,8 +459,8 @@ function App() {
     fetchSimilar(track);
   };
 
-  const fetchSimilar = async (track) => {
-    setLoading(true); setResults([]);
+  const fetchSimilar = async (track, silent = false) => {
+    if (!silent) { setLoading(true); setResults([]); }
     setResultTitle(`Vibes like "${track.name}" by ${track.artist}`);
     analytics.trackSearch(track.name, 'search');
     try {
@@ -261,49 +485,56 @@ function App() {
     if (!silent) {
       setLoading(true);
       setResults([]);
+      setSearchResults([]);
+      setVibeResults([]);
       setResultTitle('');
     }
     analytics.trackSearch(q, mode);
-    addSearchQuery(q); // Track search for AI taste analysis
+    addSearchQuery(q);
+    setRecsBatchId(prev => prev + 1); // Force 'Recommended For You' to instantly rebuild based on this vibe
     try {
       if (mode === 'search') {
-        const raw = await searchTracks(q, 20);
+        const raw = await searchTracks(q, 15);
         if (raw.length > 0) {
+          // ─── Section 1: Search Results (Neural Priority sorted) ───
           const normalized = raw.map(normalizeTrack);
-          // Pin the best match to the top
-          const qLower = q.toLowerCase().trim();
-          normalized.sort((a, b) => {
-            const aName = a.name.toLowerCase();
-            const aArtist = a.artist.toLowerCase();
-            const bName = b.name.toLowerCase();
-            const bArtist = b.artist.toLowerCase();
-            
-            // Score based on name and artist presence
-            let aScore = 0;
-            if (aName === qLower) aScore += 10;
-            else if (aName.includes(qLower)) aScore += 5;
-            if (qLower.includes(aArtist)) aScore += 3;
+          sortNeuralPriority(normalized, q);
+          const topHit = normalized[0];
+          const dedupedSearch = removeDuplicates(normalized, 2);
+          setSearchResults(dedupedSearch);
+          setResults(dedupedSearch); // backward compat for queue/play-all
+          setResultTitle(`Search Results for "${q}"`);
+          if (!silent) setLoading(false); // Show section 1 instantly
 
-            let bScore = 0;
-            if (bName === qLower) bScore += 10;
-            else if (bName.includes(qLower)) bScore += 5;
-            if (qLower.includes(bArtist)) bScore += 3;
-
-            return bScore - aScore;
-          });
-          setResults(normalized);
-          setResultTitle(`Vibes for "${q}"`);
-          setLoading(false);
+          // ─── Section 2: Songs Like This (AI Vibe Match — async) ───
+          try {
+            const vibeQueries = await getVibeMatchesForTrack(topHit.name, topHit.artist);
+            if (vibeQueries.length > 0) {
+              const vibePromises = vibeQueries.map(vq => searchTracks(vq, 1).catch(() => []));
+              const vibeResultsArray = await Promise.all(vibePromises);
+              const vibeTracks = [];
+              vibeResultsArray.forEach(vr => {
+                if (vr[0]) vibeTracks.push(normalizeTrack(vr[0]));
+              });
+              const queryClean = getCleanTitle(q);
+              const filtered = vibeTracks.filter(t => getCleanTitle(t.name) !== queryClean);
+              setVibeResults(removeDuplicates(filtered, 1, true));
+            }
+          } catch (vibeErr) {
+            console.error('[App] Vibe sync failed:', vibeErr);
+          }
         }
-        else { setResultTitle(`No results found for "${q}".`); setLoading(false); }
+        else { setResultTitle(`No results found for "${q}".`); if (!silent) setLoading(false); }
       } else if (mode === 'genre') {
         setResultTitle(`${q} Hits`);
         const raw = await getTracksByGenre(q, 20);
-        setResults(raw.map(normalizeTrack));
+        const genreResults = removeDuplicates(raw.map(normalizeTrack));
+        setResults(genreResults);
+        setSearchResults(genreResults);
         if (raw.length === 0) setResultTitle(`No ${q} tracks found right now.`);
-        setLoading(false);
+        if (!silent) setLoading(false);
       }
-    } catch { setResultTitle('Something went wrong.'); setLoading(false); }
+    } catch { setResultTitle('Something went wrong.'); if (!silent) setLoading(false); }
   };
 
   const handleGenreClick = (genre) => {
@@ -316,6 +547,8 @@ function App() {
 
   const processImage = async (file) => {
     if (!file) return;
+    // Revoke previous object URL to prevent memory leak
+    if (imagePreview) URL.revokeObjectURL(imagePreview);
     const previewUrl = URL.createObjectURL(file);
     setImagePreview(previewUrl);
     setLoading(true); setResults([]); setResultTitle('🔮 AI is deeply analyzing your image for the perfect story song...');
@@ -333,17 +566,34 @@ function App() {
       setImageMime(mime);
 
       // Trigger song analysis
-      const queries = await analyzeImageForMusic(base64, mime);
-      analytics.trackImageUpload(queries.join(', '));
-      setResultTitle(`📸 Story Songs for your image — AI detected: "${queries.slice(0, 3).join('", "')}"`);
-      
-      const allTracks = []; const seenIds = new Set();
-      const searchPromises = queries.map(q => searchTracks(q, 3).catch(() => []));
-      const resultsArray = await Promise.all(searchPromises);
-      
-      resultsArray.forEach(raw => {
-        raw.forEach(t => allTracks.push(normalizeTrack(t)));
-      });
+      let allTracks = [];
+      try {
+        const queries = await analyzeImageForMusic(base64, mime);
+        
+        // Check for fallback tokens to show "Limited Mode"
+        if (queries.includes('chill vibes') || queries.includes('trending songs')) {
+          setAiLimitedMode(true);
+        } else {
+          setAiLimitedMode(false);
+        }
+
+        analytics.trackImageUpload(queries.join(', '));
+        setResultTitle(`📸 Story Songs for your image — AI detected: "${queries.slice(0, 3).join('", "')}"`);
+        
+        const searchPromises = queries.map(q => searchTracks(q, 5).catch(() => []));
+        const resultsArray = await Promise.all(searchPromises);
+        
+        resultsArray.forEach(raw => {
+          raw.forEach(t => allTracks.push(normalizeTrack(t)));
+        });
+
+      } catch (aiErr) {
+        console.error('[App] Image AI failed:', aiErr);
+        setAiLimitedMode(true);
+        setResultTitle('📸 Story Songs (High-Speed Mode) — Using trending vibes');
+        const fallbackRaw = await searchTracks('trending hits', 10);
+        allTracks = fallbackRaw.map(normalizeTrack);
+      }
 
       const uniqueResults = removeDuplicates(allTracks);
 
@@ -351,6 +601,7 @@ function App() {
         const j = Math.floor(Math.random() * (i + 1));
         [uniqueResults[i], uniqueResults[j]] = [uniqueResults[j], uniqueResults[i]];
       }
+      
       setResults(uniqueResults.slice(0, 30));
       if (uniqueResults.length === 0) setResultTitle('AI analyzed the image but found no matching tracks. Try another image!');
       
@@ -366,29 +617,49 @@ function App() {
   };
 
   const handleActionOnTrending = async (song, action) => {
-    setLoading(true);
     try {
+      // Show immediate feedback
+      addToast(`Processing "${song.name}"...`, 'info', '#b08dff');
+      
+      // We need the full track data (ID, stream info) from Deezer
       const raw = await searchTracks(`${song.name} ${song.artist}`, 1);
-      if (raw.length > 0) {
+      
+      if (raw && raw.length > 0) {
         const track = normalizeTrack(raw[0]);
-        if (action === 'like') toggleLike(track);
-        if (action === 'queue') addToQueue(track);
-        if (action === 'playlist') {
-          const name = prompt('Add to playlist:');
-          if (name) {
-            const pl = playlists.find(p => p.name.toLowerCase() === name.toLowerCase());
-            if (pl) addTrackToPlaylist(pl.id, track);
-            else {
-              const newId = createPlaylist(name);
-              if (newId) addTrackToPlaylist(newId, track);
+        console.log('[TrendingAction] Found track:', track);
+
+        if (action === 'like') {
+          toggleLike(track);
+          const isCurrentlyLiked = likedSongs.some(ls => ls.name.toLowerCase() === track.name.toLowerCase());
+          addToast(!isCurrentlyLiked ? 'Added to Favorites' : 'Removed from Favorites', !isCurrentlyLiked ? 'success' : 'info', '#ff4081');
+          setRecsBatchId(prev => prev + 1);
+        } else if (action === 'queue') {
+          addToQueue(track);
+          addToast(`"${track.name}" added to queue`);
+        } else if (action === 'playlist') {
+          const plName = prompt(`Add "${track.name}" to playlist:`, 'My Vibe');
+          if (plName) {
+            const existingPl = playlists.find(p => p.name.toLowerCase() === plName.toLowerCase());
+            if (existingPl) {
+              addTrackToPlaylist(existingPl.id, track);
+              addToast(`Added to ${existingPl.name}`);
+            } else {
+              const newPlId = createPlaylist(plName);
+              if (newPlId) {
+                addTrackToPlaylist(newPlId, track);
+                addToast(`Created & added to "${plName}"`);
+              }
             }
+            setRecsBatchId(prev => prev + 1);
           }
         }
+      } else {
+        addToast(`Could not sync "${song.name}" with streaming services.`, 'error');
+        console.warn('[TrendingAction] No track found for:', song);
       }
     } catch (err) {
-      console.error('Trending action error:', err);
-    } finally {
-      setLoading(false);
+      console.error('[TrendingAction] Error:', err);
+      addToast('Action failed. Try again.', 'error');
     }
   };
 
@@ -411,8 +682,10 @@ function App() {
     if (base64Image) generateCaptions(base64Image, imageMime, lang);
   };
 
-  const handleTrendingClick = async (song) => {
-    const fullQuery = `${song.name} ${song.artist}`;
+  // Note: Space-bar toggle is handled by the global keyboard shortcut handler at lines 176-191
+
+  const handleTrendingClick = async (s) => {
+    const fullQuery = `${s.name} ${s.artist}`;
     
     // Play the song immediately in the background
     // We don't change mode or redirect to search anymore
@@ -428,13 +701,13 @@ function App() {
         // Play the clicked song with the rest of the search results as contextual queue
         play(normalized[0], normalized);
       } else {
-        // Direct play fallback
+        // Direct play fallback (Bug fix: was referencing undefined `song` instead of `s`)
         play({
-          id: `trending-${song.name}-${song.artist}`.replace(/\s+/g, '-'),
-          name: song.name,
-          artist: song.artist,
-          albumArt: song.cover || 'https://images.unsplash.com/photo-1470225620780-dba8ba36b745?w=500&h=500&fit=crop',
-          albumArtSmall: song.cover,
+          id: `trending-${s.name}-${s.artist}`.replace(/\s+/g, '-'),
+          name: s.name,
+          artist: s.artist,
+          albumArt: s.cover || 'https://images.unsplash.com/photo-1470225620780-dba8ba36b745?w=500&h=500&fit=crop',
+          albumArtSmall: s.cover,
           duration: 0
         });
       }
@@ -447,7 +720,11 @@ function App() {
 
   const handleFileDrop = (e) => { e.preventDefault(); setDragOver(false); const f = e.dataTransfer.files[0]; if (f?.type.startsWith('image/')) processImage(f); };
   const handleFileSelect = (e) => { const f = e.target.files[0]; if (f) processImage(f); };
-  const clearImage = () => { setImagePreview(null); setResults([]); setResultTitle(''); };
+  const clearImage = () => {
+    // Revoke object URL to prevent memory leak
+    if (imagePreview) URL.revokeObjectURL(imagePreview);
+    setImagePreview(null); setResults([]); setResultTitle('');
+  };
 
   // ── Shazam: Progressive 8s→15s Recognition ──
   const convertToWav = async (blob) => {
@@ -531,12 +808,21 @@ function App() {
       const bs = (b.name.toLowerCase().includes(sl)?2:0)+(b.artist.toLowerCase().includes(al)?1:0);
       return bs - as;
     });
-    setResults(norm);
+    
+    // Switch to Search Mode instead of overlay to show standard TrackCards
+    if (norm.length > 0) {
+      setSearchResults(norm);
+      setResults(norm);
+      setVibeResults([]);
+      setResultTitle(`🎤 Shazam Match: ${name}${album}`);
+      setMode('search');
+    } else {
+      setResultTitle(`🎤 Found: ${name} — but no playable tracks. Try searching manually.`);
+    }
     analytics.trackSearch(name, 'shazam');
-    if (!norm.length) setResultTitle(`🎤 Found: ${name} — but no playable tracks. Try searching manually.`);
   };
 
-  const GEMINI_KEY = 'AIzaSyCx18Y4hRl6ezTRZjtW_wkHNkCyOK9KBgo';
+  const GEMINI_KEY = import.meta.env.VITE_GEMINI_API_KEY || '';
 
   const PROMPT_IDENTIFY = `You are the world's #1 music identification AI.
 LISTEN TO THIS AUDIO AND IDENTIFY THE SONG.
@@ -594,13 +880,36 @@ Return ONLY JSON: {"song":"Title","artist":"Artist","confidence":"high/medium/lo
         }
       }, 1000);
 
-      // ═══ PHASE 1: At 8 seconds — early scan (runs in background) ═══
+      // ═══ PHASE 0: At 5 seconds — Shazam API (primary, real fingerprint) ═══
+      const shazamApiPromise = new Promise((resolve) => {
+        setTimeout(async () => {
+          if (shazamAbortRef.current) { resolve(null); return; }
+          try {
+            const snap = new Blob([...audioChunksRef.current], { type: recorder.mimeType || 'audio/webm' });
+            console.log(`[Shazam API] 5s snap: ${(snap.size/1024).toFixed(0)}KB`);
+            setShazamStatus('🔍 Shazam API scanning...');
+            const result = await identifyWithShazam(snap);
+            if (result && result.song) {
+              console.log(`[Shazam API] Match: ${result.song} by ${result.artist}`);
+              if (!shazamAbortRef.current) {
+                setShazamStatus(`🎯 Shazam: ${result.song} — ${result.artist} ✓`);
+                setLoading(true);
+              }
+              resolve(result);
+              return;
+            }
+          } catch (e) { console.warn('[Shazam API] 5s err:', e); }
+          resolve(null);
+        }, 5000);
+      });
+
+      // ═══ PHASE 1: At 8 seconds — AI scan fallback (Gemini) ═══
       const earlyPromise = new Promise((resolve) => {
         setTimeout(async () => {
           if (shazamAbortRef.current) { resolve(null); return; }
           try {
             const snap = new Blob([...audioChunksRef.current], { type: recorder.mimeType || 'audio/webm' });
-            console.log(`[Shazam] 8s snap: ${(snap.size/1024).toFixed(0)}KB`);
+            console.log(`[Shazam AI] 8s snap: ${(snap.size/1024).toFixed(0)}KB`);
             const wav = await convertToWav(snap);
             const b64 = await blobToBase64(wav);
             const mime = wav.type === 'audio/wav' ? 'audio/wav' : (recorder.mimeType || 'audio/webm');
@@ -608,10 +917,9 @@ Return ONLY JSON: {"song":"Title","artist":"Artist","confidence":"high/medium/lo
             if (r.text) {
               const parsed = parseShazamJson(r.text);
               if (parsed?.song) {
-                console.log(`[Shazam] 8s hit: ${parsed.song} [${parsed.confidence}]`);
-                // Show early result immediately
+                console.log(`[Shazam AI] 8s hit: ${parsed.song} [${parsed.confidence}]`);
                 if (!shazamAbortRef.current) {
-                  setShazamStatus(`🎯 Early match: ${parsed.song} — ${parsed.artist || '?'} [${parsed.confidence}] — refining with full audio...`);
+                  setShazamStatus(`🎯 AI match: ${parsed.song} — ${parsed.artist || '?'} [${parsed.confidence}] — refining...`);
                   setLoading(true);
                 }
                 resolve(parsed);
@@ -621,7 +929,7 @@ Return ONLY JSON: {"song":"Title","artist":"Artist","confidence":"high/medium/lo
             if (!r.model) {
               setShazamStatus('⚠️ AI rate-limited. Still recording... trying again with full audio.');
             }
-          } catch (e) { console.warn('[Shazam] 8s err:', e); }
+          } catch (e) { console.warn('[Shazam AI] 8s err:', e); }
           resolve(null);
         }, 8000);
       });
@@ -683,20 +991,24 @@ Return ONLY JSON: {"song":"Title","artist":"Artist","confidence":"high/medium/lo
         }, 15000);
       });
 
-      // ═══ COMBINE: Best result wins ═══
-      const [early, full] = await Promise.all([earlyPromise, fullPromise]);
+      // ═══ COMBINE: Best result wins (Shazam API > Gemini Full > Gemini Early) ═══
+      const [shazamApi, early, full] = await Promise.all([shazamApiPromise, earlyPromise, fullPromise]);
       const conf = { high: 3, medium: 2, low: 1 };
       let best = null;
 
-      if (early && full) {
+      // Shazam API is always highest priority
+      if (shazamApi) {
+        best = shazamApi;
+        console.log('[Shazam] Using API result');
+      } else if (early && full) {
         best = (conf[full.confidence] || 0) >= (conf[early.confidence] || 0) ? full : early;
-        console.log(`[Shazam] Picked ${best === full ? '15s' : '8s'} result`);
+        console.log(`[Shazam] Picked ${best === full ? '15s' : '8s'} AI result`);
       } else {
         best = full || early;
       }
 
       if (best?.song) {
-        await showShazamResults(best);
+        await parseAndShowShazamId(best);
       } else {
         setShazamStatus('🎧 Could not identify the song. Tips: hold device closer to speaker, reduce background noise, play the song louder.');
       }
@@ -717,8 +1029,8 @@ Return ONLY JSON: {"song":"Title","artist":"Artist","confidence":"high/medium/lo
   };
 
   const switchMode = (newMode) => {
-    setMode(newMode); setQuery(''); setResults([]); setResultTitle('');
-    setSelectedGenre(''); setImagePreview(null);
+    setMode(newMode); setQuery(''); setResults([]); setSearchResults([]); setVibeResults([]);
+    setResultTitle(''); setSelectedGenre(''); setImagePreview(null);
     setSuggestions([]); setShowSuggestions(false); setShazamStatus('');
     setShowTrendingPage(null);
   };
@@ -726,22 +1038,27 @@ Return ONLY JSON: {"song":"Title","artist":"Artist","confidence":"high/medium/lo
 
   return (
     <div className={`app-container ${isVoiceActive ? 'voice-aura-active' : ''} ${currentTrack ? 'has-player' : ''}`}>
-      {isVoiceActive && (
-        <div className="voice-active-overlay">
-          <div className="voice-orb-container">
-            <div className="voice-orb"></div>
-          </div>
-          <div className="voice-visualizer-bars">
-            <div className="v-bar"></div>
-            <div className="v-bar"></div>
-            <div className="v-bar"></div>
-            <div className="v-bar"></div>
-            <div className="v-bar"></div>
-          </div>
-          <p className="voice-status-text">IMAGINE AI</p>
-          <p className="voice-transcript">{voiceTranscript}</p>
-        </div>
-      )}
+      <VoiceOverlay
+        isActive={isVoiceActive}
+        status={voiceStatus}
+        transcript={voiceTranscript}
+        onDismiss={() => { setIsVoiceActive(false); setVoiceTranscript(''); voiceAssistant.stop(); }}
+      />
+
+      <FloatingMicButton
+        isActive={isVoiceActive}
+        onToggle={() => {
+          if (isVoiceActive) {
+            setIsVoiceActive(false);
+            voiceAssistant.stop();
+          } else {
+            setIsVoiceActive(true);
+            setVoiceStatus('listening');
+            setVoiceTranscript('');
+            voiceAssistant.start();
+          }
+        }}
+      />
       <div className="blobs-container">
         <div className="blob blob-1"></div>
         <div className="blob blob-2"></div>
@@ -771,17 +1088,23 @@ Return ONLY JSON: {"song":"Title","artist":"Artist","confidence":"high/medium/lo
               </div>
             )}
             {user ? (
-              <div className="user-badge" onClick={() => setShowProfile(true)} style={{ cursor: 'pointer' }}>
-                <span className="user-badge-text">{user.displayName || user.username}</span>
-                {user.profilePhoto ? (
-                  <img src={user.profilePhoto} alt="" className="user-avatar-img" />
-                ) : (
-                  <div className="user-avatar-placeholder">{(user.displayName || user.username || 'U').charAt(0)}</div>
-                )}
+              <div className="user-premium-badge" onClick={() => setShowProfile(true)}>
+                <div className="user-badge-content">
+                  <span className="user-badge-name">{user.displayName || user.username}</span>
+                  <div className="user-avatar-premium">
+                    {user.profilePhoto ? (
+                      <img src={user.profilePhoto} alt="" className="avatar-img-glow" />
+                    ) : (
+                      <div className="avatar-gradient-placeholder">
+                        <User size={16} />
+                      </div>
+                    )}
+                  </div>
+                </div>
               </div>
             ) : (
-              <div className="user-badge">
-                <span className="user-badge-text">Not logged in</span>
+              <div className="user-premium-badge guest" onClick={() => setShowAuthModal(true)}>
+                <span className="user-badge-name">Sign In</span>
               </div>
             )}
           </div>
@@ -804,172 +1127,36 @@ Return ONLY JSON: {"song":"Title","artist":"Artist","confidence":"high/medium/lo
             </div>
 
             <div className="input-area">
-              {mode === 'shazam' ? (
-                <div className="shazam-area">
-                  <div className={`shazam-visual ${isListening ? 'active' : ''}`}>
-                    <div className="shazam-ring-container">
-                      <div className="shazam-ring r1"></div>
-                      <div className="shazam-ring r2"></div>
-                      <div className="shazam-ring r3"></div>
-                    </div>
-                    <button className={`shazam-btn ${isListening ? 'listening' : ''}`} onClick={isListening ? stopShazam : startShazam}>
-                      {isListening ? <MicOff size={28} /> : <Mic size={28} />}
-                    </button>
-                  </div>
-                  <p className="shazam-label">{shazamStatus || 'Tap to identify a song playing nearby'}</p>
-                  {isListening && (
-                    <div className="shazam-waveform">
-                      {Array.from({ length: 20 }).map((_, i) => (
-                        <div key={i} className="wave-bar" style={{ animationDelay: `${i * 0.05}s` }}></div>
-                      ))}
-                    </div>
-                  )}
-                </div>
+               {mode === 'shazam' ? (
+                <ShazamSection
+                  isListening={isListening}
+                  shazamStatus={shazamStatus}
+                  onStart={startShazam}
+                  onStop={stopShazam}
+                />
               ) : mode === 'image' ? (
                 <div className="image-ai-experience">
-                  {!imagePreview ? (
-                    <div className={`image-dropzone ${dragOver ? 'drag-over' : ''}`}
-                      onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-                      onDragLeave={() => setDragOver(false)}
-                      onDrop={handleFileDrop}
-                      onClick={() => fileInputRef.current?.click()}>
-                      <input type="file" ref={fileInputRef} accept="image/*" onChange={handleFileSelect} style={{ display: 'none' }} />
-                      <Upload size={44} strokeWidth={1.5} />
-                      <p className="dropzone-title">Drop an image or click to upload</p>
-                      <p className="dropzone-sub">AI extracts mood & vibe → diverse song recommendations</p>
-                    </div>
-                  ) : (
-                    <div className="image-result-layout">
-                      <div className={`image-main-pane ${imageViewMode === 'captions' ? 'with-caption' : ''}`}>
-                        <div className="image-preview-wrapper glass-panel">
-                          <img src={imagePreview} alt="Uploaded" className="image-preview-glow" />
-                          <div className="image-actions-overlay">
-                            <button className={`mode-toggle-btn ${imageViewMode === 'songs' ? 'active' : ''}`} onClick={() => setImageViewMode('songs')}>
-                              <Music size={18} /> Songs
-                            </button>
-                            <button className={`mode-toggle-btn ${imageViewMode === 'captions' ? 'active' : ''}`} onClick={() => setImageViewMode('captions')}>
-                              <MessageSquare size={18} /> Captions
-                            </button>
-                            <button className="image-close-btn" onClick={clearImage}><X size={18} /></button>
-                          </div>
-                        </div>
-
-                        {imageViewMode === 'captions' && (
-                          <div className="caption-sidebar glass-panel">
-                            <div className="caption-sidebar-header">
-                              <Sparkles size={18} color="#b08dff" />
-                              <h5>AI Captions</h5>
-                              <div className="lang-selector">
-                                {['English', 'Hindi', 'Hinglish'].map(l => (
-                                  <button key={l} className={`lang-pill ${captionLanguage === l ? 'active' : ''}`} 
-                                    onClick={() => handleLanguageChange(l)}>
-                                    {l}
-                                  </button>
-                                ))}
-                              </div>
-                            </div>
-                            <div className="caption-list">
-                              {loadingCaptions ? (
-                                <div className="caption-loading">
-                                  <div className="shimmer-line"></div>
-                                  <div className="shimmer-line"></div>
-                                  <div className="shimmer-line"></div>
-                                </div>
-                              ) : captions.map((c, idx) => (
-                                <div key={idx} className="caption-item glass-panel">
-                                  <p>{c}</p>
-                                  <button className="copy-caption-btn" onClick={() => {
-                                    navigator.clipboard.writeText(c);
-                                    // Could add a toast here
-                                  }}>
-                                    <Send size={14} /> Copy
-                                  </button>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="trending-container">
-                    <div className="trending-header-row">
-                      <h4 className="trending-title"><Sparkles size={18} /> Instagram Trending Music</h4>
-                    </div>
-                    
-                    {/* Bollywood Trending */}
-                    <div className="trending-section">
-                      <div className="trending-section-head">
-                        <span className="trending-category-label">Bollywood Hits</span>
-                        <button className="see-more-btn" onClick={() => setShowTrendingPage('bollywood')}>See More <ChevronRight size={14} /></button>
-                      </div>
-                      <div className="horizontal-scroll">
-                        {TRENDING_BOLLYWOOD.slice(0, 8).map((s, i) => {
-                          const isTrackLiked = likedSongs.some(ls => ls.name === s.name);
-                          return (
-                            <div key={i} className="trending-card-premium glass-panel" onClick={() => handleTrendingClick(s)}>
-                              <div className="trending-card-image">
-                                <img src={s.cover} alt="" />
-                                <div className="trending-play-overlay"><PlayCircle size={24} /></div>
-                              </div>
-                              <div className="trending-card-details">
-                                <span className="trending-song-name">{s.name}</span>
-                                <span className="trending-artist-name">{s.artist}</span>
-                              </div>
-                              <div className="trending-card-actions">
-                                <button className={`trending-act-btn ${isTrackLiked ? 'active' : ''}`} onClick={(e) => { e.stopPropagation(); handleActionOnTrending(s, 'like'); }}>
-                                  <Heart size={14} fill={isTrackLiked ? 'var(--accent-primary)' : 'none'} />
-                                </button>
-                                <button className="trending-act-btn" onClick={(e) => { e.stopPropagation(); handleActionOnTrending(s, 'queue'); }}><ListPlus size={14} /></button>
-                                <button className="trending-act-btn" onClick={(e) => { e.stopPropagation(); handleActionOnTrending(s, 'playlist'); }}><PlusCircle size={14} /></button>
-                              </div>
-                            </div>
-                          );
-                        })}
-                        <div className="trending-card see-more-card glass-panel" onClick={() => setShowTrendingPage('bollywood')}>
-                          <div className="see-more-icon"><ChevronRight size={24} /></div>
-                          <span>More</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* International Trending */}
-                    <div className="trending-section">
-                      <div className="trending-section-head">
-                        <span className="trending-category-label">International Top</span>
-                        <button className="see-more-btn" onClick={() => setShowTrendingPage('international')}>See More <ChevronRight size={14} /></button>
-                      </div>
-                      <div className="horizontal-scroll">
-                        {TRENDING_INTERNATIONAL.slice(0, 8).map((s, i) => {
-                          const isTrackLiked = likedSongs.some(ls => ls.name === s.name);
-                          return (
-                            <div key={i} className="trending-card-premium glass-panel" onClick={() => handleTrendingClick(s)}>
-                              <div className="trending-card-image">
-                                <img src={s.cover} alt="" />
-                                <div className="trending-play-overlay"><PlayCircle size={24} /></div>
-                              </div>
-                              <div className="trending-card-details">
-                                <span className="trending-song-name">{s.name}</span>
-                                <span className="trending-artist-name">{s.artist}</span>
-                              </div>
-                              <div className="trending-card-actions">
-                                <button className={`trending-act-btn ${isTrackLiked ? 'active' : ''}`} onClick={(e) => { e.stopPropagation(); handleActionOnTrending(s, 'like'); }}>
-                                  <Heart size={14} fill={isTrackLiked ? 'var(--accent-primary)' : 'none'} />
-                                </button>
-                                <button className="trending-act-btn" onClick={(e) => { e.stopPropagation(); handleActionOnTrending(s, 'queue'); }}><ListPlus size={14} /></button>
-                                <button className="trending-act-btn" onClick={(e) => { e.stopPropagation(); handleActionOnTrending(s, 'playlist'); }}><PlusCircle size={14} /></button>
-                              </div>
-                            </div>
-                          );
-                        })}
-                        <div className="trending-card see-more-card glass-panel" onClick={() => setShowTrendingPage('international')}>
-                          <div className="see-more-icon"><ChevronRight size={24} /></div>
-                          <span>More</span>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
+                  <ImageAISection
+                    imagePreview={imagePreview}
+                    dragOver={dragOver}
+                    setDragOver={setDragOver}
+                    handleFileDrop={handleFileDrop}
+                    handleFileSelect={handleFileSelect}
+                    aiLimitedMode={aiLimitedMode}
+                    imageViewMode={imageViewMode}
+                    setImageViewMode={setImageViewMode}
+                    clearImage={clearImage}
+                    captions={captions}
+                    loadingCaptions={loadingCaptions}
+                    captionLanguage={captionLanguage}
+                    handleLanguageChange={handleLanguageChange}
+                  />
+                  <TrendingSection
+                    likedSongs={likedSongs}
+                    onPlay={handleTrendingClick}
+                    onAction={handleActionOnTrending}
+                    onShowMore={setShowTrendingPage}
+                  />
                 </div>
               ) : mode === 'genre' ? (
                 <div className="genre-grid">
@@ -1027,6 +1214,9 @@ Return ONLY JSON: {"song":"Title","artist":"Artist","confidence":"high/medium/lo
                               track={track} 
                               collection={recommendations} 
                               onOpenPlayer={() => setShowFullPlayer(true)} 
+                              onAction={(action) => {
+                                if (action === 'like' || action === 'playlist') setRecsBatchId(prev => prev + 1);
+                              }}
                             />
                           </div>
                         ))}
@@ -1046,87 +1236,100 @@ Return ONLY JSON: {"song":"Title","artist":"Artist","confidence":"high/medium/lo
           </div>
         </section>
 
-        {(loading || results.length > 0 || resultTitle) && (
+        {/* ═══ V2 RESULTS — 3 SECTIONS ═══ */}
+        {(loading || searchResults.length > 0 || resultTitle) && (
           <section className="results-section">
-            <div className="results-header-row">
-              {resultTitle && <h3 className="results-header"><Sparkles size={22} /> {resultTitle}</h3>}
-              {results.length > 0 && (
-                <div className="results-actions">
-                  <button className="results-action-btn" onClick={() => playAll(results)}><PlayCircle size={18} /> Play All</button>
-                  <button className="results-action-btn secondary" onClick={() => addAllToQueue(results)}><PlusCircle size={18} /> Queue All</button>
-                </div>
-              )}
-            </div>
-            {loading ? (
+            {loading && !searchResults.length ? (
               <div className="loading-spinner"><Sparkles size={48} /><p>Finding your vibe...</p></div>
-            ) : isSyncing ? (
-              <div className="syncing-toast"><Sparkles size={16} /> Syncing vibe...</div>
-            ) : results.length > 0 ? (
-              <div className="results-grid">
-                <div className="top-hit-wrapper">
-                  <div className="top-hit-badge">Top Hit</div>
-                  <TrackCard 
-                    track={results[0]} 
-                    collection={results} 
-                    onOpenPlayer={() => setShowFullPlayer(true)} 
-                  />
-                </div>
+            ) : (
+              <>
+                {/* ─── SECTION 1: Search Results ─── */}
+                {searchResults.length > 0 && (
+                  <div className="v2-results-block">
+                    <div className="v2-section-header">
+                      <h3 className="v2-section-title"><Search size={20} /> {resultTitle || `Search Results`}</h3>
+                      <div className="results-actions">
+                        <button className="results-action-btn" onClick={() => playAll(searchResults)}><PlayCircle size={16} /> Play All</button>
+                        <button className="results-action-btn secondary" onClick={() => addAllToQueue(searchResults)}><PlusCircle size={16} /> Queue All</button>
+                      </div>
+                    </div>
+                    <div className="horizontal-scroll-section">
+                      {searchResults.map((track, idx) => (
+                        <div key={track.id} className={`v2-scroll-card ${idx === 0 ? 'top-hit-card' : ''}`}>
+                          {idx === 0 && <div className="top-hit-badge">Top Hit</div>}
+                          <TrackCard 
+                            track={track} 
+                            collection={searchResults} 
+                            onOpenPlayer={() => setShowFullPlayer(true)} 
+                            onAction={(action) => {
+                              if (action === 'like' || action === 'playlist') setRecsBatchId(prev => prev + 1);
+                            }}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
-                {results.slice(1).map((track) => (
-                  <TrackCard 
-                    key={track.id} 
-                    track={track} 
-                    collection={results} 
-                    onOpenPlayer={() => setShowFullPlayer(true)} 
-                  />
-                ))}
-              </div>
-            ) : null}
+                {/* ─── SECTION 2: Songs Like This ─── */}
+                {vibeResults.length > 0 && (
+                  <div className="v2-results-block">
+                    <div className="v2-section-header">
+                      <h3 className="v2-section-title"><Sparkles size={20} /> Songs Like {searchResults[0]?.name || recentSearch}</h3>
+                    </div>
+                    <div className="horizontal-scroll-section">
+                      {vibeResults.map((track) => (
+                        <div key={track.id} className="v2-scroll-card">
+                          <TrackCard 
+                            track={track} 
+                            collection={vibeResults} 
+                            onOpenPlayer={() => setShowFullPlayer(true)} 
+                            onAction={(action) => {
+                              if (action === 'like' || action === 'playlist') setRecsBatchId(prev => prev + 1);
+                            }}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* ─── SECTION 3: Recommended For You ─── */}
+                {recommendations.length > 0 && (
+                  <div className="v2-results-block">
+                    <div className="v2-section-header">
+                      <h3 className="v2-section-title"><Heart size={20} /> Recommended For You</h3>
+                      <button className="results-action-btn" onClick={() => playAll(recommendations)}><PlayCircle size={16} /> Play Mix</button>
+                    </div>
+                    <div className="v2-vertical-list">
+                      {recommendations.slice(0, 12).map((track) => (
+                        <TrackCard 
+                          key={'rec-v2-' + track.id} 
+                          track={track} 
+                          collection={recommendations} 
+                          onOpenPlayer={() => setShowFullPlayer(true)} 
+                          onAction={(action) => {
+                            if (action === 'like' || action === 'playlist') setRecsBatchId(prev => prev + 1);
+                          }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
           </section>
         )}
 
 
         {showTrendingPage && (
-          <div className="trending-page-overlay glass-panel">
-            <header className="trending-page-header">
-              <button className="back-btn" onClick={() => setShowTrendingPage(null)}>
-                <ArrowLeft size={20} /> Back
-              </button>
-              <h2 className="trending-page-title">
-                <Sparkles size={20} color="#b08dff" />
-                {showTrendingPage === 'bollywood' ? 'Bollywood Trending' : 'International Trending'}
-              </h2>
-            </header>
-            <div className="trending-grid-full">
-              {(showTrendingPage === 'bollywood' ? TRENDING_BOLLYWOOD : TRENDING_INTERNATIONAL).map((s, i) => {
-                const isTrackLiked = likedSongs.some(ls => ls.name === s.name);
-                return (
-                  <div key={i} className="trending-row-premium glass-panel" onClick={() => { handleTrendingClick(s); /* Stay on page */ }}>
-                    <div className="trending-row-rank">{i + 1}</div>
-                    <div className="trending-row-image">
-                      <img src={s.cover} alt="" />
-                      <div className="trending-row-play"><PlayCircle size={20} /></div>
-                    </div>
-                    <div className="trending-row-info">
-                      <span className="trending-row-name">{s.name}</span>
-                      <span className="trending-row-artist">{s.artist}</span>
-                    </div>
-                    <div className="trending-row-actions">
-                      <button className={`trending-act-btn ${isTrackLiked ? 'active' : ''}`} onClick={(e) => { e.stopPropagation(); handleActionOnTrending(s, 'like'); }}>
-                        <Heart size={16} fill={isTrackLiked ? 'var(--accent-primary)' : 'none'} />
-                      </button>
-                      <button className="trending-act-btn" onClick={(e) => { e.stopPropagation(); handleActionOnTrending(s, 'queue'); }}>
-                        <ListPlus size={16} />
-                      </button>
-                      <button className="trending-act-btn" onClick={(e) => { e.stopPropagation(); handleActionOnTrending(s, 'playlist'); }}>
-                        <PlusCircle size={16} />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
+          <TrendingFullPage
+            category={showTrendingPage}
+            likedSongs={likedSongs}
+            onPlay={handleTrendingClick}
+            onAction={handleActionOnTrending}
+            onBack={() => setShowTrendingPage(null)}
+          />
         )}
       </main>
 

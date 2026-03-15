@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Play, Pause, SkipForward, SkipBack, Volume2, VolumeX, ListMusic, X, Trash2, ChevronUp, ChevronDown } from 'lucide-react';
+import { Play, Pause, SkipForward, SkipBack, Volume2, VolumeX, ListMusic, X, Trash2, ChevronUp, ChevronDown, Shuffle, Repeat } from 'lucide-react';
 import { usePlayer } from '../context/PlayerContext';
 import { useAuth } from '../context/AuthContext';
 
@@ -8,7 +8,7 @@ const AudioPlayer = ({ onExpandClick }) => {
     currentTrack, isPlaying, togglePlay, playNext, playPrev,
     queue, removeFromQueue, clearQueue, showQueue, setShowQueue,
     progress, duration, seek, volume, setVolume, muted, setMuted,
-    playAll, isLoadingAudio
+    playAll, isLoadingAudio, isShuffle, toggleShuffle, repeatMode, toggleRepeat
   } = usePlayer();
 
   const { playlists, deletePlaylist } = useAuth();
@@ -60,6 +60,9 @@ const AudioPlayer = ({ onExpandClick }) => {
           {/* Controls */}
           <div className="player-controls">
             <div className="player-buttons">
+              <button className={`player-btn ${isShuffle ? 'active' : ''}`} onClick={toggleShuffle} title="Shuffle">
+                <Shuffle size={16} />
+              </button>
               <button className="player-btn" onClick={playPrev} title="Previous"><SkipBack size={18} /></button>
               <button className={`player-btn primary ${isLoadingAudio ? 'loading-pulse' : ''}`} onClick={togglePlay} disabled={isLoadingAudio}>
                 {isLoadingAudio ? (
@@ -71,6 +74,10 @@ const AudioPlayer = ({ onExpandClick }) => {
                 )}
               </button>
               <button className="player-btn" onClick={playNext} title="Next"><SkipForward size={18} /></button>
+              <button className={`player-btn ${repeatMode !== 'none' ? 'active' : ''}`} onClick={toggleRepeat} title={`Repeat: ${repeatMode}`}>
+                <Repeat size={16} />
+                {repeatMode === 'one' && <span className="repeat-one-indicator">1</span>}
+              </button>
             </div>
             <div className="player-time-row">
               <span className="player-time">{formatTime(progress)}</span>
